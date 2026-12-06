@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.co
+*.hsaco
+*.hipfb
+microbench/calibrate_gfx1151
+microbench/calibrate_v2
+microbench/test_gtt_atomics
