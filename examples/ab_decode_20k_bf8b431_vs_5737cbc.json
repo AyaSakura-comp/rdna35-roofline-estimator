@@ -1,0 +1,242 @@
+{
+  "hardware": "AMD Radeon 8060S (gfx1151 / RDNA 3.5 Strix Halo)",
+  "model": "Qwen4-35B-A3B UD-Q4_K_M + MXFP4 decode-shadow + FlashHead",
+  "baseline_commit": "bf8b431",
+  "optimized_commit": "5737cbc",
+  "protocol": "3-round interleaved cold-restart A/B (base -> opt -> base -> opt -> base -> opt), 20K warm KV (21,145 prompt tokens), sustained 512-tok and 1024-tok greedy generation",
+  "perplexity": {
+    "wikitext2_8ch_ctx4096_base": "6.6119 +/- 0.13212",
+    "wikitext2_8ch_ctx4096_opt": "6.6119 +/- 0.13212",
+    "wikitext2_2ch_repeat_bit_exact": true,
+    "decode_shadow_1ch_m1_base": "4.2102 +/- 0.67932",
+    "decode_shadow_1ch_m1_opt": "4.1523 +/- 0.66487",
+    "decode_shadow_1ch_m1_repeat_bit_exact": true,
+    "decode_shadow_1ch_m3_base": "4.1427 +/- 0.66379",
+    "decode_shadow_1ch_m3_opt": "4.2199 +/- 0.67884"
+  },
+  "nomtp_20k_decode": {
+    "base": {
+      "prefill_cold_tps_med": 2399.4,
+      "prefill_ss_tps_med": 81.4,
+      "prefill_ss_tps_all": [
+        80.8,
+        85.1,
+        81.4
+      ],
+      "dec512_tps_med": 58.45,
+      "dec512_tps_all": [
+        58.02,
+        58.46,
+        58.45
+      ],
+      "dec512_ms_step_med": 17.076,
+      "dec512_ms_step_all": [
+        17.203,
+        17.073,
+        17.076
+      ],
+      "dec512_acc_med": 0.0,
+      "dec1024_tps_med": 58.39,
+      "dec1024_tps_all": [
+        58.23,
+        58.39,
+        58.63
+      ],
+      "dec1024_ms_step_med": 17.111,
+      "dec1024_ms_step_all": [
+        17.157,
+        17.111,
+        17.039
+      ],
+      "dec1024_acc_med": 0.0
+    },
+    "opt": {
+      "prefill_cold_tps_med": 2433.5,
+      "prefill_ss_tps_med": 86.3,
+      "prefill_ss_tps_all": [
+        86.3,
+        86.4,
+        84.8
+      ],
+      "dec512_tps_med": 63.96,
+      "dec512_tps_all": [
+        64.19,
+        63.8,
+        63.96
+      ],
+      "dec512_ms_step_med": 15.604,
+      "dec512_ms_step_all": [
+        15.549,
+        15.643,
+        15.604
+      ],
+      "dec512_acc_med": 0.0,
+      "dec1024_tps_med": 64.0,
+      "dec1024_tps_all": [
+        64.06,
+        64.0,
+        63.9
+      ],
+      "dec1024_ms_step_med": 15.61,
+      "dec1024_ms_step_all": [
+        15.596,
+        15.61,
+        15.633
+      ],
+      "dec1024_acc_med": 0.0
+    }
+  },
+  "mtp_20k_decode": {
+    "base": {
+      "prefill_cold_tps_med": 2750.3,
+      "prefill_ss_tps_med": 82.6,
+      "prefill_ss_tps_all": [
+        83.2,
+        82.4,
+        82.6
+      ],
+      "dec512_tps_med": 83.07,
+      "dec512_tps_all": [
+        83.03,
+        83.07,
+        83.36
+      ],
+      "dec512_ms_step_med": 26.629,
+      "dec512_ms_step_all": [
+        26.642,
+        26.629,
+        26.536
+      ],
+      "dec512_acc_med": 61.1,
+      "dec1024_tps_med": 95.74,
+      "dec1024_tps_all": [
+        95.74,
+        95.57,
+        95.85
+      ],
+      "dec1024_ms_step_med": 26.984,
+      "dec1024_ms_step_all": [
+        26.984,
+        27.031,
+        26.952
+      ],
+      "dec1024_acc_med": 79.7
+    },
+    "opt": {
+      "prefill_cold_tps_med": 2819.4,
+      "prefill_ss_tps_med": 86.7,
+      "prefill_ss_tps_all": [
+        86.2,
+        88.0,
+        86.7
+      ],
+      "dec512_tps_med": 104.38,
+      "dec512_tps_all": [
+        104.38,
+        104.5,
+        104.32
+      ],
+      "dec512_ms_step_med": 24.725,
+      "dec512_ms_step_all": [
+        24.725,
+        24.697,
+        24.74
+      ],
+      "dec512_acc_med": 79.7,
+      "dec1024_tps_med": 99.2,
+      "dec1024_tps_all": [
+        99.2,
+        99.45,
+        99.13
+      ],
+      "dec1024_ms_step_med": 24.437,
+      "dec1024_ms_step_all": [
+        24.437,
+        24.377,
+        24.453
+      ],
+      "dec1024_acc_med": 71.6
+    }
+  },
+  "prefill_21k_check": {
+    "base_cold_tps_med": 2737.0,
+    "opt_cold_tps_med": 2807.9,
+    "base_steady_tps_med": 2878.4,
+    "opt_steady_tps_med": 2914.2,
+    "opt_steady_tps_max": 2917.3,
+    "rounds": {
+      "base": [
+        [
+          [
+            21151,
+            7710.7,
+            2743.1
+          ],
+          [
+            21151,
+            7337.7,
+            2882.5
+          ],
+          [
+            21151,
+            7349.9,
+            2877.7
+          ]
+        ],
+        [
+          [
+            21151,
+            7745.1,
+            2730.9
+          ],
+          [
+            21151,
+            7346.3,
+            2879.1
+          ],
+          [
+            21151,
+            7365.0,
+            2871.8
+          ]
+        ]
+      ],
+      "opt": [
+        [
+          [
+            21151,
+            7535.8,
+            2806.7
+          ],
+          [
+            21151,
+            7258.0,
+            2914.2
+          ],
+          [
+            21151,
+            7257.9,
+            2914.2
+          ]
+        ],
+        [
+          [
+            21151,
+            7529.2,
+            2809.2
+          ],
+          [
+            21151,
+            7250.1,
+            2917.3
+          ],
+          [
+            21151,
+            7259.8,
+            2913.4
+          ]
+        ]
+      ]
+    }
+  }
+}
