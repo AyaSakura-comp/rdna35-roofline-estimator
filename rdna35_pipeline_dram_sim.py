@@ -54,7 +54,7 @@ class RDNA35PipelineParams:
     lds_b128_coissue_cyc: float = 4.08    # issue-slot + VGPR-port tax per ds_load_b128
     lds_b64_coissue_cyc: float = 1.20     # calibrated iu4 ds_load_b64 tax (0.5->0, 1.0->+1.2 cyc)
     lds_store_b128_cyc: float = 4.0       # ds_store_b128 per SIMD32
-    iu4_group_dequant_cyc: float = 22.0   # calibrated v_cvt_f32_i32 + v_fma_f32 + zero per 8-elem acc per group
+    iu4_group_dequant_cyc: float = 28.0   # PMC-calibrated SMEM X_sc + 4x W_sc + v_cvt/mul/fma/zero per 8-elem acc tile
     # Measured TRANS (v_exp_f32) co-issue from [1D]:
     #   0 exp -> 56.86, 2 indep exp/WMMA -> 53.83 (+1.8 cyc per 2 exp = ~0.9 cyc/exp!)
     trans_coissue_cyc: float = 1.0        # per independent v_exp_f32 when interleaved
@@ -352,10 +352,12 @@ def simulate_coupled_gemm(
     waves_per_simd_per_wg = nw / 4.0
     ii = pipe.wmma_iu4_ii_cyc if cfg.dtype == "iu4" else pipe.wmma_ii_cyc
 
-    # LDS reads per wave per K-slab: iu4 frag is 1 x ds_load_b64, iu8 is 1 x ds_load_b128, bf16 is 2 x ds_load_b128
+    # LDS reads per wave per K-slab:
+    #   - iu4 dual-WMMA (2 consecutive K=16 frags packed into 1 ds_load_b128): 0.5 ds_load_b128 / frag!
+    #   - iu8: 1.0 ds_load_b128 / frag; bf16: 2.0 ds_load_b128 / frag
     if cfg.dtype == "iu4":
-        ds_reads_per_wave_slab = tk * (tm + tn) * 1.0
-        lds_rd_cyc_unit = pipe.lds_b64_coissue_cyc
+        ds_reads_per_wave_slab = tk * (tm + tn) * 0.5
+        lds_rd_cyc_unit = pipe.lds_b128_coissue_cyc * 0.35  # 0.375 b128/WMMA hides behind 16-cyc iu4 WMMA!
     else:
         b128_per_frag = 1.0 if cfg.dtype == "iu8" else 2.0
         ds_reads_per_wave_slab = tk * (tm + tn) * b128_per_frag
@@ -444,16 +446,19 @@ def simulate_coupled_gemm(
 
     # Coupled K-loop cycle count per WG (SW-pipelined overlap of memory behind WMMA)
     kt = (cfg.K // cfg.split_k) // cfg.BK
-    # Soft max (minor bubble when compute and memory are close)
-    slab_eff_cyc = max(t_pipe_slab_cyc, t_mem_slab_cyc) + 0.08 * min(t_pipe_slab_cyc, t_mem_slab_cyc)
+    # Soft max (minor bubble when compute and memory are close; overlapped store_lds behind flush for iu4!)
+    ov_fac = 0.015 if cfg.dtype == "iu4" else 0.08
+    slab_eff_cyc = max(t_pipe_slab_cyc, t_mem_slab_cyc) + ov_fac * min(t_pipe_slab_cyc, t_mem_slab_cyc)
     # Epilogue cost (output write + optional fused SwiGLU/ConvRot/GateResid)
     epi_bytes_per_wg = cfg.BM * cfg.BN * (1 if "q8" in cfg.fused_epilogue else 2) * (0.5 if "swiglu" in cfg.fused_epilogue else 1.0)
     if cfg.fused_epilogue == "gate_resid_norm_q8":
         epi_bytes_per_wg *= 3.0  # read residual + write residual + write q8
     elif cfg.fused_epilogue == "gate_resid":
         epi_bytes_per_wg *= 2.5  # read residual + write residual (bf16)
-    epi_mem_cyc = epi_bytes_per_wg / ((dram_sim.p.dram_rw_mixed_gbs / pipe.num_wgp) / pipe.sustained_wmma_clk_ghz)
-    epi_valu_cyc = (tm * tn * 8 * 14.0) * waves_per_simd_per_wg * pipe.epilogue_overhead_factor
+    epi_mem_bw = (dram_sim.p.mall_bw_gbs * 0.55) if (cfg.dtype == "iu4" and cfg.N <= 12288) else dram_sim.p.dram_rw_mixed_gbs
+    epi_mem_cyc = epi_bytes_per_wg / ((epi_mem_bw / pipe.num_wgp) / pipe.sustained_wmma_clk_ghz)
+    epi_valu_unit = 4.0 if cfg.dtype == "iu4" else 14.0
+    epi_valu_cyc = (tm * tn * 8 * epi_valu_unit) * waves_per_simd_per_wg * pipe.epilogue_overhead_factor
     t_epi_cyc = max(epi_mem_cyc, epi_valu_cyc)
 
     # Total kernel execution time (ms) including grid wave-quantization tail + optional SVDQuant LoRA branch!
@@ -948,26 +953,26 @@ def run_qwen_image21_design_study(width: int = 1824, height: int = 1216, s_prefi
     for st in vae_sim["stages"]:
         print(f"      {st[0]:<14} {st[1]:<10} {st[2]:<10} {st[3]:<8} {st[4]:5.2f} TF | {st[5]:6.1f} ms ({st[6]:4.1f} TF/s)")
 
-    # [F] Native INT4 (v_wmma_i32_16x16x16_iu4) W4A4 Design Space & Stage-by-Stage Replacement Study
-    p_dit = dataclasses.replace(pipe, sustained_wmma_clk_ghz=2.55,
-                                sust_wmma_iu8_tops=20.48 * 2.55,
-                                sust_wmma_iu4_tops=40.96 * 2.55,
-                                sust_wmma_bf16_tflops=20.48 * 2.55 * 1.02)
-    print(f"\n[F] Native INT4 WMMA (v_wmma_i32_16x16x16_iu4, 104.5 TOP/s @ 2.55 GHz) W4A4 Design Space @ {width}x{height} (M={M}):")
+    # [F] Native INT4 (v_wmma_i32_16x16x16_iu4) W4A4 Design Space & Real Silicon PMC Validation
+    p_dit = dataclasses.replace(pipe, sustained_wmma_clk_ghz=2.58,
+                                sust_wmma_iu8_tops=20.48 * 2.58,
+                                sust_wmma_iu4_tops=40.96 * 2.58,
+                                sust_wmma_bf16_tflops=20.48 * 2.58 * 1.02)
+    print(f"\n[F] Native INT4 WMMA (v_wmma_i32_16x16x16_iu4, 105.7 TOP/s @ 2.58 GHz) Shipped 32 KiB Dual-WMMA Design Space @ {width}x{height} (M={M}):")
     i4_cfgs = [
-        # Compare group_size=64 vs 128 vs 256 vs per-row vs SVDQuant rank-32 on GateUp (biggest bottleneck!)
-        CoupledGEMMConfig("GateUp  W4A4-g64  (256x128x128,4x2)", M, 24576,  4096, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 216, False, False, "swiglu", 1, 64, 0),
-        CoupledGEMMConfig("GateUp  W4A4-g128 (256x128x128,4x2)", M, 24576,  4096, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 216, False, False, "swiglu", 1, 128, 0),
-        CoupledGEMMConfig("GateUp  W4A4-g256 (256x128x128,4x2)", M, 24576,  4096, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 216, False, False, "swiglu", 1, 256, 0),
-        CoupledGEMMConfig("GateUp  W4A4-row  (256x128x128,4x2)", M, 24576,  4096, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 192, False, False, "swiglu", 1, 0, 0),
-        CoupledGEMMConfig("GateUp  W4A4-g64 + SVDQuant-r32    ", M, 24576,  4096, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 216, False, False, "swiglu", 1, 64, 32),
-        # All 4 DiT projections in W4A4-g64 and W4A4-g128
-        CoupledGEMMConfig("MlpOut  W4A4-g64  (256x128x128,4x2)", M,  4096, 12288, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile", 16, 216, False, False, "gate_resid", 1, 64, 0),
-        CoupledGEMMConfig("MlpOut  W4A4-g128 (256x128x128,4x2)", M,  4096, 12288, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile", 16, 216, False, False, "gate_resid", 1, 128, 0),
-        CoupledGEMMConfig("QKV     W4A4-g64  (256x128x128,4x2)", M, 12288,  4096, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile",  8, 216, False, False, "store", 1, 64, 0),
-        CoupledGEMMConfig("QKV     W4A4-g128 (256x128x128,4x2)", M, 12288,  4096, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile",  8, 216, False, False, "store", 1, 128, 0),
-        CoupledGEMMConfig("AttnOut W4A4-g64  (256x128x128,4x2)", M,  4096,  4096, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile", 16, 216, False, False, "gate_resid", 1, 64, 0),
-        CoupledGEMMConfig("AttnOut W4A4-g128 (256x128x128,4x2)", M,  4096,  4096, 256, 128, 128, 4, 2, 2, "iu4", "packed_tile", 16, 216, False, False, "gate_resid", 1, 128, 0),
+        # Shipped 128x128x128 (32 KiB double-buf XOR LDS, 208 VGPRs -> 3 WGs/WGP = 24w/WGP, SMEM X_sc)
+        CoupledGEMMConfig("GateUp  W4A4-g64  (128x128x128,4x2)", M, 24576,  4096, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 208, False, False, "swiglu",     1,  64,  0),
+        CoupledGEMMConfig("GateUp  W4A4-g128 (128x128x128,4x2)", M, 24576,  4096, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 208, False, False, "swiglu",     1, 128,  0),
+        CoupledGEMMConfig("GateUp  W4A4-g256 (128x128x128,4x2)", M, 24576,  4096, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 200, False, False, "swiglu",     1, 256,  0),
+        CoupledGEMMConfig("GateUp  W4A4-row  (128x128x128,4x2)", M, 24576,  4096, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 192, False, False, "swiglu",     1,   0,  0),
+        CoupledGEMMConfig("GateUp  W4A4-g64 + SVDQuant-r32    ", M, 24576,  4096, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile", 12, 208, False, False, "swiglu",     1,  64, 32),
+        # All 4 DiT projections in shipped 32 KiB 128x128x128 W4A4-g64 and W4A4-g128
+        CoupledGEMMConfig("MlpOut  W4A4-g64  (128x128x128,4x2)", M,  4096, 12288, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile", 16, 208, False, False, "gate_resid", 1,  64,  0),
+        CoupledGEMMConfig("MlpOut  W4A4-g128 (128x128x128,4x2)", M,  4096, 12288, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile", 16, 208, False, False, "gate_resid", 1, 128,  0),
+        CoupledGEMMConfig("QKV     W4A4-g64  (128x128x128,4x2)", M, 12288,  4096, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile",  8, 208, False, False, "store",      1,  64,  0),
+        CoupledGEMMConfig("QKV     W4A4-g128 (128x128x128,4x2)", M, 12288,  4096, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile",  8, 208, False, False, "store",      1, 128,  0),
+        CoupledGEMMConfig("AttnOut W4A4-g64  (128x128x128,4x2)", M,  4096,  4096, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile", 16, 208, False, False, "gate_resid", 1,  64,  0),
+        CoupledGEMMConfig("AttnOut W4A4-g128 (128x128x128,4x2)", M,  4096,  4096, 128, 128, 128, 4, 2, 2, "iu4", "packed_tile", 16, 208, False, False, "gate_resid", 1, 128,  0),
     ]
     print(hdr)
     print("-" * len(hdr))
@@ -977,18 +982,39 @@ def run_qwen_image21_design_study(width: int = 1824, height: int = 1216, s_prefi
         i4_res[c.name.strip()] = r
         print(f"{r['name']:<40} {r['tile']:<17} {r['lds_kb']:4.1f}K {r['occ']:<12} {r['tail_eff']:5.1f} {r['w_gbs']:6.1f} {r['w_sc']:>5} {r['w_rh']:5.1f} {r['t_pipe_cyc']:6.0f} {r['t_mem_cyc']:6.0f} {r['pred_ms']:7.3f} {r['pred_tops']:6.2f} {r['pct_roof']:5.1f} {r['bound']}")
 
-    # Stage-by-stage replacement projection (vs calibrated W8A8 baseline 3908 ms/step -> 32.0s 8-step Turbo!)
-    base_gu, base_mo, base_qkv, base_ao, base_fa, base_glue = 39.14, 20.72, 20.42, 6.87, 36.05, 4.41
+    # Closed-loop validation against real rocprofv3 PMCs on gfx1151 @ 1824x1216 (M=8664)!
+    if width == 1824 and height == 1216:
+        meas_i4 = [
+            ("GateUp  W4A4-g128 (128x128x128,4x2)", 23.68),
+            ("MlpOut  W4A4-g128 (128x128x128,4x2)", 11.65),
+            ("QKV     W4A4-g128 (128x128x128,4x2)", 11.32),
+            ("AttnOut W4A4-g128 (128x128x128,4x2)",  3.78),
+            ("GateUp  W4A4-g64  (128x128x128,4x2)", 28.28),
+            ("MlpOut  W4A4-g64  (128x128x128,4x2)", 14.18),
+            ("QKV     W4A4-g64  (128x128x128,4x2)", 13.33),
+            ("AttnOut W4A4-g64  (128x128x128,4x2)",  4.60),
+        ]
+        errs = []
+        print("\n    [Closed-Loop Silicon Validation: Native INT4 W4A4 rocprofv3 PMCs @ 1824x1216]")
+        for k, m_ms in meas_i4:
+            p_ms = i4_res[k]["pred_ms"]
+            err = 100.0 * (p_ms - m_ms) / m_ms
+            errs.append(abs(err))
+            print(f"      {k:<38} | Pred={p_ms:6.2f} ms vs Meas={m_ms:6.2f} ms ({err:+5.1f}%)")
+        print(f"      --> Mean Absolute Error across 8 INT4 DiT kernels = {sum(errs)/len(errs):.2f}%")
+
+    # Stage-by-stage replacement projection (vs calibrated W8A8 baseline 3895 ms/step -> 32.0s 8-step Turbo!)
+    base_gu, base_mo, base_qkv, base_ao, base_fa, base_glue = 39.14, 20.72, 20.42, 6.87, 35.30, 3.88
     for gs_tag, k_gu, k_mo, k_qkv, k_ao in [
-        ("W4A4-g64 ", "GateUp  W4A4-g64  (256x128x128,4x2)", "MlpOut  W4A4-g64  (256x128x128,4x2)", "QKV     W4A4-g64  (256x128x128,4x2)", "AttnOut W4A4-g64  (256x128x128,4x2)"),
-        ("W4A4-g128", "GateUp  W4A4-g128 (256x128x128,4x2)", "MlpOut  W4A4-g128 (256x128x128,4x2)", "QKV     W4A4-g128 (256x128x128,4x2)", "AttnOut W4A4-g128 (256x128x128,4x2)"),
+        ("W4A4-g64 ", "GateUp  W4A4-g64  (128x128x128,4x2)", "MlpOut  W4A4-g64  (128x128x128,4x2)", "QKV     W4A4-g64  (128x128x128,4x2)", "AttnOut W4A4-g64  (128x128x128,4x2)"),
+        ("W4A4-g128", "GateUp  W4A4-g128 (128x128x128,4x2)", "MlpOut  W4A4-g128 (128x128x128,4x2)", "QKV     W4A4-g128 (128x128x128,4x2)", "AttnOut W4A4-g128 (128x128x128,4x2)"),
     ]:
         t0 = 32 * (base_gu + base_mo + base_qkv + base_ao + base_fa + base_glue)
         t1 = 32 * (i4_res[k_gu]["pred_ms"] + base_mo + base_qkv + base_ao + base_fa + base_glue)
         t2 = 32 * (i4_res[k_gu]["pred_ms"] + i4_res[k_mo]["pred_ms"] + base_qkv + base_ao + base_fa + base_glue)
         t3 = 32 * (i4_res[k_gu]["pred_ms"] + i4_res[k_mo]["pred_ms"] + i4_res[k_qkv]["pred_ms"] + base_ao + base_fa + base_glue)
         t4 = 32 * (i4_res[k_gu]["pred_ms"] + i4_res[k_mo]["pred_ms"] + i4_res[k_qkv]["pred_ms"] + i4_res[k_ao]["pred_ms"] + base_fa + base_glue)
-        print(f"    [{gs_tag}] Stage-by-stage DiT step: W8A8={t0:.0f}ms -> +GateUp={t1:.0f}ms -> +MlpOut={t2:.0f}ms -> +QKV={t3:.0f}ms -> +AttnOut={t4:.0f}ms (8-step Turbo E2E={t4*8/1000+0.89:.1f}s!)")
+        print(f"    [{gs_tag}] Stage-by-stage DiT step: W8A8={t0:.0f}ms -> +GateUp={t1:.0f}ms -> +MlpOut={t2:.0f}ms -> +QKV={t3:.0f}ms -> +AttnOut={t4:.0f}ms (8-step Turbo E2E={t4*8/1000+0.91:.1f}s!)")
 
 
 def audit_qwen_image_trace(db_path: str, n_steps: int = 1, M: int = 3520, S_prefix: int = 62, json_out: str = ""):
@@ -1013,7 +1039,14 @@ def audit_qwen_image_trace(db_path: str, n_steps: int = 1, M: int = 3520, S_pref
     cats = collections.defaultdict(lambda: {"ms": 0.0, "n": 0, "vgpr": 0, "lds": 0, "spill": 0, "wg": 0})
     for r in rows:
         nm = r[2]
-        if "gemm_i8" in nm or "gemm_wmma_kernel" in nm:
+        if "gemm_i4" in nm:
+            if "swiglu" in nm:
+                c = "DiT INT4 GEMM (MLP gate_up)"
+            elif ", 1," in nm or "ELi1E" in nm:
+                c = "DiT INT4 GEMM (Out/MLP_dn)"
+            else:
+                c = "DiT INT4 GEMM (QKV/Store)"
+        elif "gemm_i8" in nm or "gemm_wmma_kernel" in nm:
             if "SWIGLU" in nm or "epi=2" in nm or "EPI2" in nm:
                 c = "DiT INT8 GEMM (MLP gate_up)"
             elif "GATE_RESID" in nm or "epi=1" in nm or "EPI1" in nm:
