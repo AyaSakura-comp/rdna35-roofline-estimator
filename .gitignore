@@ -7,4 +7,6 @@ __pycache__/
 *.hipfb
 microbench/calibrate_gfx1151
 microbench/calibrate_v2
+microbench/calibrate_pipeline_dram
+microbench/calibrate_dram_banks
 microbench/test_gtt_atomics
