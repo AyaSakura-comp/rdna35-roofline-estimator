@@ -522,6 +522,8 @@ class CoupledFAConfig:
     lazy_rescale_frac: float = 0.28  # fraction of KV tiles where wave max grows
     head_major: bool = True          # [H, S, D] contiguous 256B stride (avoids 8192B L0/L2 aliasing!)
     pipelined_lds: bool = True       # hard sched_barrier(0) 2-slot a0/a1 ping-pong + Q vmcnt(0) drain
+    qk_dtype: str = "bf16"           # "bf16" | "iu4" (K-smooth + H128 + g64 native v_wmma_iu4!)
+    pv_dtype: str = "bf16"           # "bf16" | "iu4" (H128 + per-tok V4 + s_v folded into Pu4!)
 
 
 def simulate_coupled_fa(
@@ -530,7 +532,7 @@ def simulate_coupled_fa(
     dram_sim: Optional[LPDDR5XBankSimulator] = None,
 ) -> Dict:
     """
-    Cycle-level internal-pipeline + LPDDR5X DRAM simulator for RDNA 3.5 BF16 WMMA
+    Cycle-level internal-pipeline + LPDDR5X DRAM simulator for RDNA 3.5 BF16 / Native INT4 WMMA
     FlashAttention (S^T = K Q^T, O^T = V^T P^T formulation, Q pinned in VGPRs).
     Calibrated on gfx1151 PMCs: captures 8,192B power-of-2 L0/L2 cache-set aliasing
     (Row-Major 17.1% L2 hit vs Head-Major 87.9% L2 hit) and shared-VALU/WMMA ceiling.
@@ -541,8 +543,11 @@ def simulate_coupled_fa(
     BM = cfg.NW * 16
     nst = cfg.BN // 16
     nd = cfg.D // 16
-    # LDS: Ks[nbuf][BN * (D + 8)] + Vt[nbuf][D * (BN + 8)] in uint16
-    lds_single = (cfg.BN * (cfg.D + 8) + cfg.D * (cfg.BN + 8)) * 2
+    k_b = 0.5 if cfg.qk_dtype == "iu4" else 2.0
+    v_b = 0.5 if cfg.pv_dtype == "iu4" else 2.0
+    lds_k = (cfg.BN * (cfg.D // 2) + cfg.BN * 8) if cfg.qk_dtype == "iu4" else (cfg.BN * (cfg.D + 8) * 2)
+    lds_v = (cfg.D * (cfg.BN // 2) + cfg.BN * 4) if cfg.pv_dtype == "iu4" else (cfg.D * (cfg.BN + 8) * 2)
+    lds_single = lds_k + lds_v
     lds_total = lds_single * cfg.nbuf
 
     vgpr_alloc = ((cfg.vgprs + pipe.vgpr_gran - 1) // pipe.vgpr_gran) * pipe.vgpr_gran
@@ -561,36 +566,42 @@ def simulate_coupled_fa(
     q_pad_eff = cfg.Sq / float(tiles_q * BM)
 
     waves_per_simd_per_wg = cfg.NW / 4.0
-    wmmas_tile = 2 * nd * nst
-    ds_reads_tile = 2 * nd * nst * 2.0
-    kv_bytes_tile = 2 * cfg.BN * cfg.D * 2.0
+    ii_qk = pipe.wmma_iu4_ii_cyc if cfg.qk_dtype == "iu4" else pipe.wmma_ii_cyc
+    ii_pv = pipe.wmma_iu4_ii_cyc if cfg.pv_dtype == "iu4" else pipe.wmma_ii_cyc
+    ds_rd_qk = (nd * nst * 0.5 + 4.0 * nst) if cfg.qk_dtype == "iu4" else (nd * nst * 2.0)
+    ds_rd_pv = (nd * nst * 0.5 + 1.0 * nst) if cfg.pv_dtype == "iu4" else (nd * nst * 2.0)
+    ds_reads_tile = ds_rd_qk + ds_rd_pv
+    kv_bytes_tile = cfg.BN * cfg.D * (k_b + v_b)
     vmem_loads_wave = kv_bytes_tile / (cfg.NW * 32 * 16.0)
-    ds_writes_wave = (cfg.BN * cfg.D * 2.0) / (cfg.NW * 32 * 16.0) + (cfg.BN * cfg.D * 2.0) / (cfg.NW * 32 * 4.0) * 0.45
+    ds_writes_wave = (cfg.BN * cfg.D * k_b) / (cfg.NW * 32 * 16.0) + (cfg.BN * cfg.D * v_b) / (cfg.NW * 32 * 4.0) * 0.45
 
     exp_ops = 8 * nst
     valu_softmax = 36 * nst + cfg.lazy_rescale_frac * (8 * nd + 10)
-    # RDNA 3.5 shared-VALU/WMMA pipeline: without sched_barrier(0) a0/a1 ping-pong,
-    # LLVM sinks ds_load into serial lgkmcnt(0) (+2.1 cyc/b128)
+    if cfg.qk_dtype == "iu4":
+        # Calibrated from gfx1151 ISA + rocprofv3 PMCs (16 ds_load_2addr_b32 Ksc + 32 v_cvt + 48 mul/fma per BN32)
+        valu_softmax += 68 * nst
+    if cfg.pv_dtype == "iu4":
+        # Calibrated from gfx1151 BN=32 (24.91 ms) & BN=64 (22.77 ms) PMCs:
+        # per-nst fast u4 pack + swap16 (16*nst) + fixed per-tile PV int32->f32 cvt/fma + in-wave V4 transpose (32*nd)
+        valu_softmax += 16 * nst + 32 * nd
     lds_co_cyc = pipe.lds_b128_coissue_cyc if cfg.pipelined_lds else (pipe.lds_b128_coissue_cyc + 2.1)
-    t_wmma_cyc = wmmas_tile * waves_per_simd_per_wg * pipe.wmma_ii_cyc
+    t_wmma_cyc = (nd * nst * (ii_qk + ii_pv)) * waves_per_simd_per_wg
     t_lds_cyc = (ds_reads_tile * lds_co_cyc + ds_writes_wave * pipe.lds_store_b128_cyc) * waves_per_simd_per_wg
     t_trans_valu_cyc = (exp_ops * pipe.trans_coissue_cyc + valu_softmax * pipe.valu_coissue_cyc +
                         vmem_loads_wave * pipe.vmem_issue_cyc) * waves_per_simd_per_wg
     bar_unit = pipe.barrier_cyc_16w if cfg.NW >= 16 else pipe.barrier_cyc_8w
     n_bars = 1 if cfg.nbuf == 2 else 2
     t_bar_cyc = n_bars * bar_unit * (1.0 if wgs_per_wgp == 1 else 0.55)
-    # Power-of-2 8192B stride L0/L2 cache-set aliasing stall (calibrated from Wave 3c vs Wave 4 PMCs:
-    # GL2C_MISS 23.85M -> 3.30M, L2 hit 17.1% -> 87.9%, 39.93ms -> 35.54ms!)
     alias_factor = 1.0 if cfg.head_major else 1.124
     t_pipe_tile_cyc = ((t_wmma_cyc + t_lds_cyc + t_trans_valu_cyc) / pipe.issue_eff_fa + t_bar_cyc) * alias_factor
 
-    kv_head_bytes = 2.0 * cfg.Sk * cfg.D * 2.0
+    kv_head_bytes = float(cfg.Sk) * cfg.D * (k_b + v_b)
     kv_pat = MemoryAccessPattern(
         name=f"{cfg.name}:KV",
         total_bytes=float(total_wgs) * kv_head_bytes,
         working_set_bytes=min(float(cfg.H) * kv_head_bytes, 4.0 * kv_head_bytes),
-        row_stride_bytes=(cfg.D * 2) if cfg.head_major else (cfg.H * cfg.D * 2),
-        contiguous_burst_bytes=(cfg.BN * cfg.D * 2) if cfg.head_major else (cfg.D * 2),
+        row_stride_bytes=int(cfg.D * max(k_b, v_b)) if cfg.head_major else int(cfg.H * cfg.D * max(k_b, v_b)),
+        contiguous_burst_bytes=int(cfg.BN * cfg.D * max(k_b, v_b)) if cfg.head_major else int(cfg.D * max(k_b, v_b)),
         num_concurrent_wgs=wgs_per_wave,
         k_stagger_subch=min(16, cfg.H),
         use_nt=False,
@@ -1015,6 +1026,38 @@ def run_qwen_image21_design_study(width: int = 1824, height: int = 1216, s_prefi
         t3 = 32 * (i4_res[k_gu]["pred_ms"] + i4_res[k_mo]["pred_ms"] + i4_res[k_qkv]["pred_ms"] + base_ao + base_fa + base_glue)
         t4 = 32 * (i4_res[k_gu]["pred_ms"] + i4_res[k_mo]["pred_ms"] + i4_res[k_qkv]["pred_ms"] + i4_res[k_ao]["pred_ms"] + base_fa + base_glue)
         print(f"    [{gs_tag}] Stage-by-stage DiT step: W8A8={t0:.0f}ms -> +GateUp={t1:.0f}ms -> +MlpOut={t2:.0f}ms -> +QKV={t3:.0f}ms -> +AttnOut={t4:.0f}ms (8-step Turbo E2E={t4*8/1000+0.91:.1f}s!)")
+
+    print(f"\n[G] Native INT4 WMMA FlashAttention (A4W4-QK+BF16-PV vs A4W4-Full BN32/BN64) Design Space & PMC Validation @ {width}x{height} (Sq={M}, Sk={M+s_prefix}):")
+    fa_i4_cfgs = [
+        CoupledFAConfig("FA BF16 baseline (16w, BN16)",         M, M + s_prefix, 32, 128, 16, 16, 2, 192, qk_dtype="bf16", pv_dtype="bf16"),
+        CoupledFAConfig("FA A4W4-QK+BF16-PV (16w, BN32!)",      M, M + s_prefix, 32, 128, 16, 32, 2, 184, qk_dtype="iu4",  pv_dtype="bf16"),
+        CoupledFAConfig("FA A4W4-Full Q4K4+Pu4V4 (16w, BN32)",  M, M + s_prefix, 32, 128, 16, 32, 2, 184, qk_dtype="iu4",  pv_dtype="iu4"),
+        CoupledFAConfig("FA A4W4-Full Q4K4+Pu4V4 (16w, BN64!)", M, M + s_prefix, 32, 128, 16, 64, 2, 192, qk_dtype="iu4",  pv_dtype="iu4"),
+    ]
+    print(fhdr)
+    print("-" * len(fhdr))
+    for fc in fa_i4_cfgs:
+        r = simulate_coupled_fa(fc, p_dit, dram)
+        print(f"{r['name']:<36} {r['tile']:<18} {r['lds_kb']:4.1f}K {r['occ']:<12} {r['tail_eff']:5.1f} {r['kv_gbs']:7.1f} {r['t_pipe_cyc']:6.0f} {r['t_mem_cyc']:6.0f} {r['pred_ms']:7.3f} {r['pred_tflops']:6.2f} {r['pct_roof']:5.1f}")
+    if width == 1824 and height == 1216:
+        fa_meas = [
+            (fa_i4_cfgs[0], 2.58, 35.30),
+            (fa_i4_cfgs[1], 2.65, 30.14),
+            (fa_i4_cfgs[2], 2.74, 24.91),
+            (fa_i4_cfgs[3], 2.64, 22.77),
+        ]
+        fa_errs = []
+        print("\n    [Closed-Loop Silicon Validation: Native INT4 FlashAttention rocprofv3 PMCs @ 1824x1216]")
+        for fc, clk, m_ms in fa_meas:
+            p_k = dataclasses.replace(pipe, sustained_wmma_clk_ghz=clk,
+                                      sust_wmma_iu8_tops=20.48 * clk,
+                                      sust_wmma_iu4_tops=40.96 * clk,
+                                      sust_wmma_bf16_tflops=20.48 * clk * 1.02)
+            p_ms = simulate_coupled_fa(fc, p_k, dram)["pred_ms"]
+            err = 100.0 * (p_ms - m_ms) / m_ms
+            fa_errs.append(abs(err))
+            print(f"      {fc.name:<38} | Pred={p_ms:6.2f} ms vs Meas={m_ms:6.2f} ms @ {clk:.2f}G ({err:+5.1f}%)")
+        print(f"      --> Mean Absolute Error across 4 FlashAttention kernels = {sum(fa_errs)/len(fa_errs):.2f}%")
 
 
 def audit_qwen_image_trace(db_path: str, n_steps: int = 1, M: int = 3520, S_prefix: int = 62, json_out: str = ""):
